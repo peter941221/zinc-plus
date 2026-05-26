@@ -31,7 +31,7 @@ use zinc_poly::{
     utils::{ArithErrors, build_eq_x_r_inner, eq_eval},
 };
 use zinc_transcript::traits::{ConstTranscribable, Transcript};
-use zinc_uair::{TraceRow, Uair, ideal::ImpossibleIdeal};
+use zinc_uair::{ConstraintRing, TraceRow, Uair, ideal::ImpossibleIdeal};
 use zinc_utils::{
     UNCHECKED, add, cfg_iter, from_ref::FromRef, inner_product::InnerProduct,
     inner_transparent_field::InnerTransparentField, powers,
@@ -77,6 +77,70 @@ impl<F: InnerTransparentField + FromPrimitiveWithConfig + Send + Sync> CombinedP
         num_vars: usize,
         max_degree: usize,
         field_cfg: &F::Config,
+    ) -> Result<(MultiDegreeSumcheckGroup<F>, CprProverAncillary), CombinedPolyResolverError<F>>
+    where
+        F::Inner: ConstTranscribable + Send + Sync + Zero + Default,
+        F::Modulus: ConstTranscribable,
+        F: 'static,
+        U::Scalar: 'static,
+        U: Uair,
+    {
+        Self::prepare_sumcheck_group_inner::<U>(
+            transcript,
+            trace_matrix,
+            evaluation_point,
+            projected_scalars,
+            num_constraints,
+            num_vars,
+            max_degree,
+            field_cfg,
+            None,
+        )
+    }
+
+    #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)]
+    pub fn prepare_sumcheck_group_typed<U>(
+        transcript: &mut impl Transcript,
+        trace_matrix: Vec<DenseMultilinearExtension<F::Inner>>,
+        evaluation_point: &[F],
+        projected_scalars: &HashMap<U::Scalar, F>,
+        num_constraints: usize,
+        num_vars: usize,
+        max_degree: usize,
+        field_cfg: &F::Config,
+        tag_filter: ConstraintRing,
+    ) -> Result<(MultiDegreeSumcheckGroup<F>, CprProverAncillary), CombinedPolyResolverError<F>>
+    where
+        F::Inner: ConstTranscribable + Send + Sync + Zero + Default,
+        F::Modulus: ConstTranscribable,
+        F: 'static,
+        U::Scalar: 'static,
+        U: Uair,
+    {
+        Self::prepare_sumcheck_group_inner::<U>(
+            transcript,
+            trace_matrix,
+            evaluation_point,
+            projected_scalars,
+            num_constraints,
+            num_vars,
+            max_degree,
+            field_cfg,
+            Some(tag_filter),
+        )
+    }
+
+    #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)]
+    fn prepare_sumcheck_group_inner<U>(
+        transcript: &mut impl Transcript,
+        trace_matrix: Vec<DenseMultilinearExtension<F::Inner>>,
+        evaluation_point: &[F],
+        projected_scalars: &HashMap<U::Scalar, F>,
+        num_constraints: usize,
+        num_vars: usize,
+        max_degree: usize,
+        field_cfg: &F::Config,
+        tag_filter: Option<ConstraintRing>,
     ) -> Result<(MultiDegreeSumcheckGroup<F>, CprProverAncillary), CombinedPolyResolverError<F>>
     where
         F::Inner: ConstTranscribable + Send + Sync + Zero + Default,
@@ -154,7 +218,12 @@ impl<F: InnerTransparentField + FromPrimitiveWithConfig + Send + Sync> CombinedP
             let selector = &mle_values[0];
             let eq_r = &mle_values[1];
 
-            let mut folder = ConstraintFolder::new(&folding_challenge_powers, &zero);
+            let mut folder = match tag_filter {
+                Some(tag_filter) => {
+                    ConstraintFolder::new_with_tag_filter(&folding_challenge_powers, &zero, tag_filter)
+                }
+                None => ConstraintFolder::new(&folding_challenge_powers, &zero),
+            };
 
             let project = |scalar: &U::Scalar| {
                 projected_scalars
@@ -280,6 +349,66 @@ impl<F: InnerTransparentField + FromPrimitiveWithConfig + Send + Sync> CombinedP
         F::Modulus: ConstTranscribable,
         U: Uair,
     {
+        Self::prepare_verifier_inner::<U>(
+            transcript,
+            proof,
+            claimed_sum,
+            ic_check_subclaim,
+            num_constraints,
+            num_vars,
+            projecting_element,
+            field_cfg,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_verifier_typed<U>(
+        transcript: &mut impl Transcript,
+        proof: &CprProof<F>,
+        claimed_sum: F,
+        ic_check_subclaim: &ideal_check::VerifierSubclaim<F>,
+        num_constraints: usize,
+        num_vars: usize,
+        projecting_element: &F,
+        field_cfg: &F::Config,
+        tag_filter: ConstraintRing,
+    ) -> Result<CprVerifierAncillary<F>, CombinedPolyResolverError<F>>
+    where
+        F::Inner: ConstTranscribable,
+        F::Modulus: ConstTranscribable,
+        U: Uair,
+    {
+        Self::prepare_verifier_inner::<U>(
+            transcript,
+            proof,
+            claimed_sum,
+            ic_check_subclaim,
+            num_constraints,
+            num_vars,
+            projecting_element,
+            field_cfg,
+            Some(tag_filter),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_verifier_inner<U>(
+        transcript: &mut impl Transcript,
+        proof: &CprProof<F>,
+        claimed_sum: F,
+        ic_check_subclaim: &ideal_check::VerifierSubclaim<F>,
+        num_constraints: usize,
+        num_vars: usize,
+        projecting_element: &F,
+        field_cfg: &F::Config,
+        tag_filter: Option<ConstraintRing>,
+    ) -> Result<CprVerifierAncillary<F>, CombinedPolyResolverError<F>>
+    where
+        F::Inner: ConstTranscribable,
+        F::Modulus: ConstTranscribable,
+        U: Uair,
+    {
         let uair_sig = U::signature();
         proof
             .validate_evaluation_sizes(uair_sig.total_cols().cols(), uair_sig.down_cols().cols())?;
@@ -304,13 +433,21 @@ impl<F: InnerTransparentField + FromPrimitiveWithConfig + Send + Sync> CombinedP
         let folding_challenge_powers: Vec<F> =
             powers(folding_challenge, one.clone(), num_constraints);
 
+        let collector = tag_filter.map(|_| zinc_uair::ideal_collector::collect_ideals::<U>(num_constraints));
+
         // TODO(Alex): investigate if parallelising this is beneficial.
         // Compute v_0 + \alpha * v_1 + ... + \alpha ^ k * v_k.
         let expected_sum = ic_check_subclaim
             .values
             .iter()
-            .zip(&folding_challenge_powers)
-            .map(|(claimed_value, random_coeff)| {
+            .enumerate()
+            .filter(|(idx, _)| match (&collector, tag_filter) {
+                (Some(collector), Some(tag_filter)) => {
+                    collector.tags[*idx] == tag_filter && !collector.ideals[*idx].is_zero_ideal()
+                }
+                _ => true,
+            })
+            .map(|(idx, claimed_value)| {
                 let deg = claimed_value.degree().map_or(0, |d| add!(d, 1));
                 DynamicPolyFInnerProduct::inner_product::<UNCHECKED>(
                     &claimed_value.coeffs[..deg],
@@ -318,7 +455,7 @@ impl<F: InnerTransparentField + FromPrimitiveWithConfig + Send + Sync> CombinedP
                     zero.clone(),
                 )
                 .expect("inner product cannot fail here")
-                    * random_coeff
+                    * &folding_challenge_powers[idx]
             })
             .fold(zero.clone(), |acc, term| acc + term);
 
@@ -367,6 +504,62 @@ impl<F: InnerTransparentField + FromPrimitiveWithConfig + Send + Sync> CombinedP
         F::Modulus: ConstTranscribable,
         U: Uair,
     {
+        Self::finalize_verifier_inner::<U>(
+            transcript,
+            proof,
+            shared_point,
+            expected_evaluation,
+            ancillary,
+            projected_scalars,
+            field_cfg,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_verifier_typed<U>(
+        transcript: &mut impl Transcript,
+        proof: CprProof<F>,
+        shared_point: Vec<F>,
+        expected_evaluation: F,
+        ancillary: CprVerifierAncillary<F>,
+        projected_scalars: &HashMap<U::Scalar, F>,
+        field_cfg: &F::Config,
+        tag_filter: ConstraintRing,
+    ) -> Result<VerifierSubclaim<F>, CombinedPolyResolverError<F>>
+    where
+        F::Inner: ConstTranscribable,
+        F::Modulus: ConstTranscribable,
+        U: Uair,
+    {
+        Self::finalize_verifier_inner::<U>(
+            transcript,
+            proof,
+            shared_point,
+            expected_evaluation,
+            ancillary,
+            projected_scalars,
+            field_cfg,
+            Some(tag_filter),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_verifier_inner<U>(
+        transcript: &mut impl Transcript,
+        proof: CprProof<F>,
+        shared_point: Vec<F>,
+        expected_evaluation: F,
+        ancillary: CprVerifierAncillary<F>,
+        projected_scalars: &HashMap<U::Scalar, F>,
+        field_cfg: &F::Config,
+        tag_filter: Option<ConstraintRing>,
+    ) -> Result<VerifierSubclaim<F>, CombinedPolyResolverError<F>>
+    where
+        F::Inner: ConstTranscribable,
+        F::Modulus: ConstTranscribable,
+        U: Uair,
+    {
         let uair_sig = U::signature();
         let down_layout = uair_sig.down_cols().as_column_layout();
         let zero = F::zero_with_cfg(field_cfg);
@@ -379,7 +572,12 @@ impl<F: InnerTransparentField + FromPrimitiveWithConfig + Send + Sync> CombinedP
             one.clone(),
         )?;
 
-        let mut folder = ConstraintFolder::new(&ancillary.folding_challenge_powers, &zero);
+        let mut folder = match tag_filter {
+            Some(tag_filter) => {
+                ConstraintFolder::new_with_tag_filter(&ancillary.folding_challenge_powers, &zero, tag_filter)
+            }
+            None => ConstraintFolder::new(&ancillary.folding_challenge_powers, &zero),
+        };
 
         let project = |scalar: &U::Scalar| {
             projected_scalars
@@ -466,16 +664,26 @@ mod tests {
         ideal_check::IdealCheckProtocol,
         projections::{ProjectedTrace, evaluate_trace_to_column_mles, project_scalars_to_field},
         sumcheck::multi_degree::MultiDegreeSumcheck,
-        test_utils::{LIMBS, run_ideal_check_prover_combined, test_config},
+        test_utils::{
+            LIMBS, run_ideal_check_prover_combined, run_ideal_check_prover_combined_typed,
+            test_config,
+        },
     };
-    use crypto_primitives::{crypto_bigint_int::Int, crypto_bigint_monty::MontyField};
+    use crypto_primitives::{
+        ConstSemiring, crypto_bigint_int::Int, crypto_bigint_monty::MontyField,
+    };
     use rand::rng;
-    use zinc_poly::univariate::dense::DensePolynomial;
+    use std::marker::PhantomData;
+    use zinc_poly::{
+        mle::DenseMultilinearExtension,
+        univariate::{dense::DensePolynomial, dynamic::over_field::DynamicPolynomialF},
+    };
     use zinc_test_uair::{
         GenerateRandomTrace, TestUairNoMultiplication, TestUairSimpleMultiplication,
     };
     use zinc_transcript::Blake3Transcript;
     use zinc_uair::{
+        ConstraintRing, PublicColumnLayout, TotalColumnLayout, TraceRow, Uair, UairTrace,
         constraint_counter::count_constraints,
         degree_counter::count_max_degree,
         ideal::{DegreeOneIdeal, Ideal, IdealCheck},
@@ -604,6 +812,183 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Debug)]
+    struct TypedLinearUair<R>(PhantomData<R>);
+
+    impl<R> Uair for TypedLinearUair<R>
+    where
+        R: ConstSemiring + From<i32> + 'static,
+    {
+        type Ideal = DegreeOneIdeal<R>;
+        type Scalar = DensePolynomial<R, 32>;
+
+        fn signature() -> zinc_uair::UairSignature {
+            zinc_uair::UairSignature::new(
+                TotalColumnLayout::new(0, 2, 0),
+                PublicColumnLayout::default(),
+                vec![],
+                vec![],
+            )
+        }
+
+        fn constrain_general<B, FromR, MulByScalar, IFromR>(
+            b: &mut B,
+            up: TraceRow<B::Expr>,
+            _down: TraceRow<B::Expr>,
+            _from_ref: FromR,
+            _mbs: MulByScalar,
+            ideal_from_ref: IFromR,
+        ) where
+            B: zinc_uair::ConstraintBuilder,
+            FromR: Fn(&Self::Scalar) -> B::Expr,
+            MulByScalar: Fn(&B::Expr, &Self::Scalar) -> Option<B::Expr>,
+            IFromR: Fn(&Self::Ideal) -> B::Ideal,
+        {
+            let up = up.arbitrary_poly;
+            let fp_ideal = ideal_from_ref(&DegreeOneIdeal::new(R::from(2)));
+            let z_ideal = ideal_from_ref(&DegreeOneIdeal::new(R::from(3)));
+
+            b.assert_in_ideal_typed(up[0].clone() - &up[1], &fp_ideal, ConstraintRing::Fp);
+            b.assert_in_ideal_typed(up[0].clone() + &up[1], &z_ideal, ConstraintRing::Z);
+            b.assert_zero(up[0].clone() - &up[0]);
+        }
+    }
+
+    impl<R> GenerateRandomTrace<32> for TypedLinearUair<R>
+    where
+        R: ConstSemiring + From<i32> + 'static,
+    {
+        type PolyCoeff = R;
+        type Int = R;
+
+        fn generate_random_trace<Rng: rand::RngCore + ?Sized>(
+            num_vars: usize,
+            _rng: &mut Rng,
+        ) -> UairTrace<'static, R, R, 32, 32> {
+            let len = 1 << num_vars;
+
+            let a_poly = DensePolynomial::new([R::from(0), R::from(1)]);
+            let b_poly = DensePolynomial::new([R::from(12), R::from(-5)]);
+
+            let a: DenseMultilinearExtension<DensePolynomial<R, 32>> =
+                (0..len).map(|_| a_poly.clone()).collect();
+            let b: DenseMultilinearExtension<_> = (0..len).map(|_| b_poly.clone()).collect();
+
+            UairTrace {
+                arbitrary_poly: vec![a, b].into(),
+                ..Default::default()
+            }
+        }
+    }
+
+    fn test_typed_cpr_successful_verification(num_vars: usize, tag_filter: ConstraintRing) {
+        let field_cfg = test_config();
+        let mut rng = rng();
+
+        let mut prover_transcript = Blake3Transcript::new();
+        let mut verifier_transcript = prover_transcript.clone();
+
+        let trace = TypedLinearUair::<Int<5>>::generate_random_trace(num_vars, &mut rng);
+
+        let (ic_proof, ic_prover_state, projected_scalars, projected_trace) =
+            run_ideal_check_prover_combined_typed::<TypedLinearUair<Int<5>>, 32>(
+                num_vars,
+                &trace,
+                &mut prover_transcript,
+                tag_filter,
+            );
+
+        let num_constraints = count_constraints::<TypedLinearUair<Int<5>>>();
+        let ic_check_subclaim = TypedLinearUair::<Int<5>>::verify_as_subprotocol_typed(
+            &mut verifier_transcript,
+            ic_proof,
+            num_constraints,
+            num_vars,
+            |ideal_over_ring| ideal_over_ring.map(|i| DegreeOneIdeal::from_with_cfg(i, &field_cfg)),
+            &field_cfg,
+            tag_filter,
+        )
+        .expect("typed IC verification failed");
+
+        let max_degree = count_max_degree::<TypedLinearUair<Int<5>>>();
+
+        let projecting_element: MontyField<4> =
+            prover_transcript.get_field_challenge(&test_config());
+        let projected_scalars =
+            project_scalars_to_field(projected_scalars, &projecting_element).unwrap();
+
+        let (cpr_group, cpr_ancillary) =
+            CombinedPolyResolver::prepare_sumcheck_group_typed::<TypedLinearUair<Int<5>>>(
+                &mut prover_transcript,
+                evaluate_trace_to_column_mles(
+                    &ProjectedTrace::RowMajor(projected_trace),
+                    &projecting_element,
+                ),
+                &ic_prover_state.evaluation_point,
+                &projected_scalars,
+                num_constraints,
+                num_vars,
+                max_degree,
+                &test_config(),
+                tag_filter,
+            )
+            .expect("typed CPR prepare failed");
+
+        let (md_proof, states) = MultiDegreeSumcheck::prove_as_subprotocol(
+            &mut prover_transcript,
+            vec![cpr_group],
+            num_vars,
+            &test_config(),
+        );
+
+        let (proof, _) = CombinedPolyResolver::finalize_prover(
+            &mut prover_transcript,
+            states.into_iter().next().unwrap(),
+            cpr_ancillary,
+            &test_config(),
+        )
+        .expect("typed CPR finalize failed");
+
+        let projecting_element: MontyField<LIMBS> =
+            verifier_transcript.get_field_challenge(&test_config());
+
+        let cpr_verifier_ancillary =
+            CombinedPolyResolver::prepare_verifier_typed::<TypedLinearUair<Int<5>>>(
+                &mut verifier_transcript,
+                &proof,
+                md_proof.claimed_sums()[0].clone(),
+                &ic_check_subclaim,
+                num_constraints,
+                num_vars,
+                &projecting_element,
+                &test_config(),
+                tag_filter,
+            )
+            .expect("typed CPR prepare_verifier failed");
+
+        let md_subclaims = MultiDegreeSumcheck::verify_as_subprotocol(
+            &mut verifier_transcript,
+            num_vars,
+            &md_proof,
+            &test_config(),
+        )
+        .expect("typed MultiDegreeSumcheck verify failed");
+
+        assert!(
+            CombinedPolyResolver::finalize_verifier_typed::<TypedLinearUair<Int<5>>>(
+                &mut verifier_transcript,
+                proof,
+                md_subclaims.point().to_vec(),
+                md_subclaims.expected_evaluations()[0].clone(),
+                cpr_verifier_ancillary,
+                &projected_scalars,
+                &test_config(),
+                tag_filter,
+            )
+            .is_ok()
+        );
+    }
+
     #[test]
     fn test_successful_verification() {
         let field_cfg = test_config();
@@ -618,5 +1003,15 @@ mod tests {
             num_vars,
             |_ideal_over_ring| IdealOrZero::<DegreeOneIdeal<_>>::zero(),
         );
+    }
+
+    #[test]
+    fn typed_cpr_successful_verification_fp() {
+        test_typed_cpr_successful_verification(2, ConstraintRing::Fp);
+    }
+
+    #[test]
+    fn typed_cpr_successful_verification_z() {
+        test_typed_cpr_successful_verification(2, ConstraintRing::Z);
     }
 }
