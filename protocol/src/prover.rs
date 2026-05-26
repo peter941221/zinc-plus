@@ -17,7 +17,7 @@ use zinc_piop::{
 use zinc_poly::univariate::dynamic::over_field::DynamicPolynomialF;
 use zinc_transcript::traits::{ConstTranscribable, Transcript};
 use zinc_uair::{
-    Uair, UairSignature, UairTrace, constraint_counter::count_constraints,
+    ConstraintRing, Uair, UairSignature, UairTrace, constraint_counter::count_constraints,
     degree_counter::count_max_degree,
 };
 use zinc_utils::{
@@ -137,6 +137,7 @@ pub struct ProverIdealChecked<
     // New
     ic_proof: IdealCheckProof<F>,
     ic_eval_point: Vec<F>,
+    tag_filter: Option<ConstraintRing>,
 }
 
 /// After step 4 (eval projection). `projected_scalars_fx` has been consumed.
@@ -158,6 +159,7 @@ pub struct ProverEvalProjected<
     // New
     projected_trace_f: Vec<DenseMultilinearExtension<F::Inner>>,
     projected_scalars_f: HashMap<U::Scalar, F>,
+    tag_filter: Option<ConstraintRing>,
 }
 
 /// After step 5 (sumcheck).
@@ -461,6 +463,34 @@ impl_with_type_bounds!(ProverProjectedCombined
             projected_scalars_fx: self.projected_scalars_fx,
             ic_proof,
             ic_eval_point: ic_prover_state.evaluation_point,
+            tag_filter: None,
+        })
+    }
+
+    pub fn step3_ideal_check_typed(
+        mut self,
+        tag_filter: ConstraintRing,
+    ) -> Result<ProverIdealChecked<'a, Zt, U, F, D, FD>, ProtocolError<F, U::Ideal>> {
+        let num_constraints = count_constraints::<U>();
+
+        let (ic_proof, ic_prover_state) = U::prove_combined_typed(
+            &mut self.base.pcs_transcript.fs_transcript,
+            &self.projected_trace,
+            &self.projected_scalars_fx,
+            num_constraints,
+            self.base.num_vars,
+            &self.field_cfg,
+            tag_filter,
+        )?;
+
+        Ok(ProverIdealChecked {
+            base: self.base,
+            field_cfg: self.field_cfg,
+            projected_trace: ProjectedTrace::RowMajor(self.projected_trace),
+            projected_scalars_fx: self.projected_scalars_fx,
+            ic_proof,
+            ic_eval_point: ic_prover_state.evaluation_point,
+            tag_filter: Some(tag_filter),
         })
     }
 });
@@ -494,6 +524,34 @@ impl_with_type_bounds!(ProverProjectedMleFirst
             projected_scalars_fx: self.projected_scalars_fx,
             ic_proof,
             ic_eval_point: ic_prover_state.evaluation_point,
+            tag_filter: None,
+        })
+    }
+
+    pub fn step3_ideal_check_typed(
+        mut self,
+        tag_filter: ConstraintRing,
+    ) -> Result<ProverIdealChecked<'a, Zt, U, F, D, FD>, ProtocolError<F, U::Ideal>> {
+        let num_constraints = count_constraints::<U>();
+
+        let (ic_proof, ic_prover_state) = U::prove_mle_first_typed(
+            &mut self.base.pcs_transcript.fs_transcript,
+            &self.projected_trace,
+            &self.projected_scalars_fx,
+            num_constraints,
+            self.base.num_vars,
+            &self.field_cfg,
+            tag_filter,
+        )?;
+
+        Ok(ProverIdealChecked {
+            base: self.base,
+            field_cfg: self.field_cfg,
+            projected_trace: ProjectedTrace::ColumnMajor(self.projected_trace),
+            projected_scalars_fx: self.projected_scalars_fx,
+            ic_proof,
+            ic_eval_point: ic_prover_state.evaluation_point,
+            tag_filter: Some(tag_filter),
         })
     }
 });
@@ -523,6 +581,7 @@ impl_with_type_bounds!(ProverIdealChecked
             ic_eval_point: self.ic_eval_point,
             projected_trace_f,
             projected_scalars_f,
+            tag_filter: self.tag_filter,
         })
     }
 });
@@ -541,16 +600,29 @@ impl_with_type_bounds!(ProverEvalProjected
         let num_constraints = count_constraints::<U>();
         let max_degree = count_max_degree::<U>();
 
-        let (cpr_group, cpr_ancillary) = CombinedPolyResolver::prepare_sumcheck_group::<U>(
-            &mut self.base.pcs_transcript.fs_transcript,
-            self.projected_trace_f.clone(),
-            &self.ic_eval_point,
-            &self.projected_scalars_f,
-            num_constraints,
-            self.base.num_vars,
-            max_degree,
-            &self.field_cfg,
-        )?;
+        let (cpr_group, cpr_ancillary) = match self.tag_filter {
+            Some(tag_filter) => CombinedPolyResolver::prepare_sumcheck_group_typed::<U>(
+                &mut self.base.pcs_transcript.fs_transcript,
+                self.projected_trace_f.clone(),
+                &self.ic_eval_point,
+                &self.projected_scalars_f,
+                num_constraints,
+                self.base.num_vars,
+                max_degree,
+                &self.field_cfg,
+                tag_filter,
+            )?,
+            None => CombinedPolyResolver::prepare_sumcheck_group::<U>(
+                &mut self.base.pcs_transcript.fs_transcript,
+                self.projected_trace_f.clone(),
+                &self.ic_eval_point,
+                &self.projected_scalars_f,
+                num_constraints,
+                self.base.num_vars,
+                max_degree,
+                &self.field_cfg,
+            )?,
+        };
 
         let mut groups = vec![cpr_group];
 
@@ -893,6 +965,39 @@ where
             committed
                 .step2_combined(project_scalar)?
                 .step3_ideal_check()?
+        };
+
+        ideal_checked
+            .step4_eval_projection()?
+            .step5_sumcheck()?
+            .step6_multipoint_eval()?
+            .step7_lift_and_project()?
+            .step8_pcs_open::<CHECK_FOR_OVERFLOW>()?
+            .finish()
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn prove_typed<const MLE_FIRST: bool, const CHECK_FOR_OVERFLOW: bool>(
+        pp: &(
+            ZipPlusParams<Zt::BinaryZt, Zt::BinaryLc>,
+            ZipPlusParams<Zt::ArbitraryZt, Zt::ArbitraryLc>,
+            ZipPlusParams<Zt::IntZt, Zt::IntLc>,
+        ),
+        trace: &UairTrace<'static, Zt::Int, Zt::Int, D, D>,
+        num_vars: usize,
+        project_scalar: impl Fn(&U::Scalar, &F::Config) -> DynamicPolynomialF<F>,
+        tag_filter: ConstraintRing,
+    ) -> Result<Proof<F>, ProtocolError<F, U::Ideal>> {
+        let committed = Self::step0_fold(trace)?.step1_commit(pp, num_vars)?;
+
+        let ideal_checked = if MLE_FIRST {
+            committed
+                .step2_mle_first(project_scalar)?
+                .step3_ideal_check_typed(tag_filter)?
+        } else {
+            committed
+                .step2_combined(project_scalar)?
+                .step3_ideal_check_typed(tag_filter)?
         };
 
         ideal_checked

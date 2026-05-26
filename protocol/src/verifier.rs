@@ -19,7 +19,7 @@ use zinc_transcript::{
     traits::{ConstTranscribable, Transcript},
 };
 use zinc_uair::{
-    Uair, UairSignature, UairTrace,
+    ConstraintRing, Uair, UairSignature, UairTrace,
     constraint_counter::count_constraints,
     ideal::{Ideal, IdealCheck},
     ideal_collector::IdealOrZero,
@@ -129,6 +129,7 @@ pub struct VerifierIdealChecked<
     proof_witness_lifted_evals: Vec<DynamicPolynomialF<F>>,
     proof_lookup_proof: Option<BatchedLookupProof<F>>,
     proof_booleanity: Option<BooleanityProof<F>>,
+    tag_filter: Option<ConstraintRing>,
     _phantom: PhantomData<(U, IdealOverF)>,
 }
 
@@ -157,6 +158,7 @@ pub struct VerifierEvalProjected<
     proof_witness_lifted_evals: Vec<DynamicPolynomialF<F>>,
     proof_lookup_proof: Option<BatchedLookupProof<F>>,
     proof_booleanity: Option<BooleanityProof<F>>,
+    tag_filter: Option<ConstraintRing>,
     _phantom: PhantomData<(U, IdealOverF)>,
 }
 
@@ -407,6 +409,42 @@ where
             proof_witness_lifted_evals: self.proof_witness_lifted_evals,
             proof_lookup_proof: self.proof_lookup_proof,
             proof_booleanity: self.proof_booleanity,
+            tag_filter: None,
+            _phantom: PhantomData,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn step2_ideal_check_typed(
+        mut self,
+        project_ideal: impl Fn(&IdealOrZero<U::Ideal>, &F::Config) -> IdealOverF,
+        tag_filter: ConstraintRing,
+    ) -> Result<VerifierIdealChecked<'a, Zt, U, F, IdealOverF, D, FD>, ProtocolError<F, IdealOverF>>
+    {
+        let num_constraints = count_constraints::<U>();
+
+        let ic_subclaim = U::verify_as_subprotocol_typed::<_, IdealOverF, _>(
+            &mut self.base.pcs_transcript.fs_transcript,
+            self.proof_ideal_check,
+            num_constraints,
+            self.base.num_vars,
+            |ideal| project_ideal(ideal, &self.field_cfg),
+            &self.field_cfg,
+            tag_filter,
+        )?;
+
+        Ok(VerifierIdealChecked {
+            base: self.base,
+            field_cfg: self.field_cfg,
+            ic_subclaim,
+            proof_commitments: self.proof_commitments,
+            proof_resolver: self.proof_resolver,
+            proof_combined_sumcheck: self.proof_combined_sumcheck,
+            proof_multipoint_eval: self.proof_multipoint_eval,
+            proof_witness_lifted_evals: self.proof_witness_lifted_evals,
+            proof_lookup_proof: self.proof_lookup_proof,
+            proof_booleanity: self.proof_booleanity,
+            tag_filter: Some(tag_filter),
             _phantom: PhantomData,
         })
     }
@@ -454,6 +492,7 @@ where
             proof_witness_lifted_evals: self.proof_witness_lifted_evals,
             proof_lookup_proof: self.proof_lookup_proof,
             proof_booleanity: self.proof_booleanity,
+            tag_filter: self.tag_filter,
             _phantom: PhantomData,
         })
     }
@@ -489,16 +528,29 @@ where
         let num_constraints = count_constraints::<U>();
 
         // CPR pre-sumcheck: squeezes folding challenge \alpha.
-        let cpr_verifier_ancillary = CombinedPolyResolver::prepare_verifier::<U>(
-            &mut self.base.pcs_transcript.fs_transcript,
-            &self.proof_resolver,
-            self.proof_combined_sumcheck.claimed_sums()[0].clone(),
-            &self.ic_subclaim,
-            num_constraints,
-            self.base.num_vars,
-            &self.projecting_element_f,
-            &self.field_cfg,
-        )?;
+        let cpr_verifier_ancillary = match self.tag_filter {
+            Some(tag_filter) => CombinedPolyResolver::prepare_verifier_typed::<U>(
+                &mut self.base.pcs_transcript.fs_transcript,
+                &self.proof_resolver,
+                self.proof_combined_sumcheck.claimed_sums()[0].clone(),
+                &self.ic_subclaim,
+                num_constraints,
+                self.base.num_vars,
+                &self.projecting_element_f,
+                &self.field_cfg,
+                tag_filter,
+            )?,
+            None => CombinedPolyResolver::prepare_verifier::<U>(
+                &mut self.base.pcs_transcript.fs_transcript,
+                &self.proof_resolver,
+                self.proof_combined_sumcheck.claimed_sums()[0].clone(),
+                &self.ic_subclaim,
+                num_constraints,
+                self.base.num_vars,
+                &self.projecting_element_f,
+                &self.field_cfg,
+            )?,
+        };
 
         // Booleanity pre-sumcheck: squeezes r, \gamma, \delta in that order.
         // Determined statically from the UAIR signature, so prover and
@@ -538,15 +590,27 @@ where
         )
         .map_err(CombinedPolyResolverError::SumcheckError)?;
 
-        let cpr_subclaim = CombinedPolyResolver::finalize_verifier::<U>(
-            &mut self.base.pcs_transcript.fs_transcript,
-            self.proof_resolver,
-            md_subclaims.point().to_vec(),
-            md_subclaims.expected_evaluations()[0].clone(),
-            cpr_verifier_ancillary,
-            &self.projected_scalars_f,
-            &self.field_cfg,
-        )?;
+        let cpr_subclaim = match self.tag_filter {
+            Some(tag_filter) => CombinedPolyResolver::finalize_verifier_typed::<U>(
+                &mut self.base.pcs_transcript.fs_transcript,
+                self.proof_resolver,
+                md_subclaims.point().to_vec(),
+                md_subclaims.expected_evaluations()[0].clone(),
+                cpr_verifier_ancillary,
+                &self.projected_scalars_f,
+                &self.field_cfg,
+                tag_filter,
+            )?,
+            None => CombinedPolyResolver::finalize_verifier::<U>(
+                &mut self.base.pcs_transcript.fs_transcript,
+                self.proof_resolver,
+                md_subclaims.point().to_vec(),
+                md_subclaims.expected_evaluations()[0].clone(),
+                cpr_verifier_ancillary,
+                &self.projected_scalars_f,
+                &self.field_cfg,
+            )?,
+        };
 
         let bool_subclaim = if let Some(anc) = bool_verifier_ancillary {
             let booleanity_proof = self
@@ -964,6 +1028,39 @@ where
         )?
         .step1_prime_projection()?
         .step2_ideal_check(project_ideal)?
+        .step3_eval_projection(project_scalar)?
+        .step4_sumcheck_verify()?
+        .step5_multipoint_eval::<U>()?
+        .step6_lifted_evals::<U>()?
+        .step7_pcs_verify::<U, CHECK_FOR_OVERFLOW>()?
+        .finish::<F>()
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn verify_typed<IdealOverF, const CHECK_FOR_OVERFLOW: bool>(
+        vp: &(
+            ZipPlusParams<Zt::BinaryZt, Zt::BinaryLc>,
+            ZipPlusParams<Zt::ArbitraryZt, Zt::ArbitraryLc>,
+            ZipPlusParams<Zt::IntZt, Zt::IntLc>,
+        ),
+        proof: Proof<F>,
+        public_trace: &UairTrace<Zt::Int, Zt::Int, D, D>,
+        num_vars: usize,
+        project_scalar: impl Fn(&U::Scalar, &F::Config) -> DynamicPolynomialF<F>,
+        project_ideal: impl Fn(&IdealOrZero<U::Ideal>, &F::Config) -> IdealOverF,
+        tag_filter: ConstraintRing,
+    ) -> Result<(), ProtocolError<F, IdealOverF>>
+    where
+        IdealOverF: Ideal + IdealCheck<DynamicPolynomialF<F>>,
+    {
+        ZincPlusPiop::<Zt, U, F, D, FD>::step0_reconstruct_transcript::<IdealOverF>(
+            vp,
+            proof,
+            public_trace,
+            num_vars,
+        )?
+        .step1_prime_projection()?
+        .step2_ideal_check_typed(project_ideal, tag_filter)?
         .step3_eval_projection(project_scalar)?
         .step4_sumcheck_verify()?
         .step5_multipoint_eval::<U>()?
