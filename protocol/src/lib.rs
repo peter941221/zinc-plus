@@ -93,6 +93,17 @@ pub struct Proof<F: PrimeField> {
     pub booleanity_proof: Option<BooleanityProof<F>>,
 }
 
+/// Dual-prime wrapper over the existing protocol proof.
+///
+/// The inner proof carries the `Fp` branch through the full protocol stack.
+/// The extra `ideal_check_z` carries the `Z` branch ideal-check proof under
+/// the second transcript prime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DualPrimeProof<F: PrimeField> {
+    pub inner: Proof<F>,
+    pub ideal_check_z: IdealCheckProof<F>,
+}
+
 impl<F> GenTranscribable for Proof<F>
 where
     F: PrimeField,
@@ -195,6 +206,37 @@ where
     }
 }
 
+impl<F> GenTranscribable for DualPrimeProof<F>
+where
+    F: PrimeField,
+    F::Inner: ConstTranscribable,
+    F::Modulus: ConstTranscribable,
+{
+    fn read_transcription_bytes_exact(bytes: &[u8]) -> Self {
+        let (inner_len, bytes) = u32::read_transcription_bytes_subset(bytes);
+        let inner_len = usize::try_from(inner_len).expect("inner length must fit usize");
+        let (inner_bytes, bytes) = bytes.split_at(inner_len);
+        let inner = Proof::<F>::read_transcription_bytes_exact(inner_bytes);
+        let (ideal_check_z, bytes) = IdealCheckProof::<F>::read_transcription_bytes_subset(bytes);
+        assert!(bytes.is_empty(), "All bytes should be consumed");
+        Self { inner, ideal_check_z }
+    }
+
+    fn write_transcription_bytes_exact(&self, mut buf: &mut [u8]) {
+        let inner_len =
+            u32::try_from(self.inner.get_num_bytes()).expect("inner length must fit u32");
+        inner_len.write_transcription_bytes_exact(&mut buf[..u32::NUM_BYTES]);
+        buf = &mut buf[u32::NUM_BYTES..];
+
+        let inner_len = self.inner.get_num_bytes();
+        self.inner
+            .write_transcription_bytes_exact(&mut buf[..inner_len]);
+        buf = &mut buf[inner_len..];
+
+        self.ideal_check_z.write_transcription_bytes_subset(buf);
+    }
+}
+
 impl<F> Transcribable for Proof<F>
 where
     F: PrimeField,
@@ -226,6 +268,21 @@ where
             // booleanity presence flag + optional payload
             + u32::NUM_BYTES
             + booleanity_bytes
+    }
+}
+
+impl<F> Transcribable for DualPrimeProof<F>
+where
+    F: PrimeField,
+    F::Inner: ConstTranscribable,
+    F::Modulus: ConstTranscribable,
+{
+    #[allow(clippy::arithmetic_side_effects)]
+    fn get_num_bytes(&self) -> usize {
+        u32::NUM_BYTES
+            + self.inner.get_num_bytes()
+            + IdealCheckProof::<F>::LENGTH_NUM_BYTES
+            + self.ideal_check_z.get_num_bytes()
     }
 }
 
@@ -477,7 +534,7 @@ where
 mod tests {
     use super::*;
     use crate::fold::FoldBinaryTrace4x;
-    use crypto_bigint::U64;
+    use crypto_bigint::{ConstZero, U64};
     use crypto_primitives::{
         ConstSemiring, Field, crypto_bigint_int::Int, crypto_bigint_monty::MontyField,
         crypto_bigint_uint::Uint,
@@ -889,6 +946,72 @@ mod tests {
                         project_scalar_fn,
                         default_project_ideal!(),
                         verify_tag,
+                    );
+                check_verification(verification_result);
+            };
+        }
+
+        run_protocol!(false);
+        run_protocol!(true);
+    }
+
+    fn do_test_dual_prime<Zt, U>(
+        num_vars: usize,
+        linear_codes: (Zt::BinaryLc, Zt::ArbitraryLc, Zt::IntLc),
+        tamper: impl Fn(&mut DualPrimeProof<F>),
+        check_verification: impl Fn(Result<(), ProtocolError<F, IdealOrZero<DegreeOneIdeal<F>>>>),
+    ) where
+        Zt: ZincTypes<D, QUARTER_D>,
+        <Zt::BinaryZt as ZipTypes>::Cw: ProjectableToField<F>,
+        <Zt::ArbitraryZt as ZipTypes>::Eval: ProjectableToField<F>,
+        <Zt::ArbitraryZt as ZipTypes>::Cw: ProjectableToField<F>,
+        <Zt::IntZt as ZipTypes>::Cw: ProjectableToField<F>,
+        U: Uair<Ideal = DegreeOneIdeal<Zt::Int>, Scalar = DensePolynomial<Zt::Int, D>>
+            + GenerateRandomTrace<D, PolyCoeff = Zt::Int, Int = Zt::Int>
+            + 'static,
+        F: for<'a> FromWithConfig<&'a Zt::Int>
+            + for<'a> FromWithConfig<&'a Zt::CombR>
+            + for<'a> FromWithConfig<&'a Zt::Chal>
+            + for<'a> FromWithConfig<&'a Zt::Pt>,
+        <F as Field>::Inner: FromRef<Zt::Fmod>,
+        <F as Field>::Modulus: FromRef<Zt::Fmod>,
+    {
+        let mut rng = rng();
+        let pp = setup_pp::<Zt>(num_vars, linear_codes);
+
+        let trace = U::generate_random_trace(num_vars, &mut rng);
+
+        let sig = U::signature();
+        let public_trace = trace.public(&sig);
+
+        macro_rules! run_protocol {
+            ($mle_first:ident) => {
+                let mut proof = ZincPlusPiop::<Zt, U, F, D, QUARTER_D>::prove_dual_prime::<
+                    { $mle_first },
+                    CHECKED,
+                >(&pp, &trace, num_vars, project_scalar_fn)
+                .expect("Dual-prime prover failed");
+
+                let mut transcript = PcsProverTranscript::new_from_commitments(std::iter::empty());
+                transcript
+                    .write(&proof)
+                    .expect("Failed to serialize dual-prime proof");
+                let mut transcript = transcript.into_verification_transcript();
+                let proof_2 = transcript
+                    .read()
+                    .expect("Failed to deserialize dual-prime proof after serialization");
+                assert_eq!(proof, proof_2);
+
+                tamper(&mut proof);
+
+                let verification_result =
+                    ZincPlusPiop::<Zt, U, F, D, QUARTER_D>::verify_dual_prime::<_, CHECKED>(
+                        &pp,
+                        proof,
+                        &public_trace,
+                        num_vars,
+                        project_scalar_fn,
+                        default_project_ideal!(),
                     );
                 check_verification(verification_result);
             };
@@ -1322,6 +1445,38 @@ mod tests {
                     res.unwrap_err(),
                     ProtocolError::IdealCheck(..) | ProtocolError::Resolver(..)
                 ));
+            },
+        );
+    }
+
+    #[test]
+    fn test_dual_prime_protocol_e2e() {
+        let num_vars = 4;
+        do_test_dual_prime::<TestZincTypesIprs, TypedLinearUair<ZtInt>>(
+            num_vars,
+            (
+                make_iprs(num_vars),
+                make_iprs(num_vars),
+                make_iprs(num_vars),
+            ),
+            |_| {},
+            |res| res.unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_dual_prime_protocol_tamper_z_ideal_check() {
+        let num_vars = 4;
+        do_test_dual_prime::<TestZincTypesIprs, TypedLinearUair<ZtInt>>(
+            num_vars,
+            (
+                make_iprs(num_vars),
+                make_iprs(num_vars),
+                make_iprs(num_vars),
+            ),
+            |proof| proof.ideal_check_z.combined_mle_values[1] = DynamicPolynomialF::ZERO,
+            |res| {
+                assert!(matches!(res.unwrap_err(), ProtocolError::Resolver(..)));
             },
         );
     }

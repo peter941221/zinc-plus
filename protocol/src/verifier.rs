@@ -465,6 +465,35 @@ where
     U: Uair + 'static,
     IdealOverF: Ideal,
 {
+    pub fn verify_additional_typed_ideal_check(
+        mut self,
+        project_ideal: impl Fn(&IdealOrZero<U::Ideal>, &F::Config) -> IdealOverF,
+        proof: IdealCheckProof<F>,
+        tag_filter: ConstraintRing,
+    ) -> Result<Self, ProtocolError<F, IdealOverF>>
+    where
+        IdealOverF: IdealCheck<DynamicPolynomialF<F>>,
+    {
+        let num_constraints = count_constraints::<U>();
+        let field_cfg = self
+            .base
+            .pcs_transcript
+            .fs_transcript
+            .get_random_field_cfg::<F, Zt::Fmod, Zt::PrimeTest>();
+
+        let _subclaim = U::verify_as_subprotocol_typed::<_, IdealOverF, _>(
+            &mut self.base.pcs_transcript.fs_transcript,
+            proof,
+            num_constraints,
+            self.base.num_vars,
+            |ideal| project_ideal(ideal, &field_cfg),
+            &field_cfg,
+            tag_filter,
+        )?;
+
+        Ok(self)
+    }
+
     /// Step 3: Evaluation projection. Consumes `project_scalar`.
     pub fn step3_eval_projection(
         mut self,
@@ -1061,6 +1090,40 @@ where
         )?
         .step1_prime_projection()?
         .step2_ideal_check_typed(project_ideal, tag_filter)?
+        .step3_eval_projection(project_scalar)?
+        .step4_sumcheck_verify()?
+        .step5_multipoint_eval::<U>()?
+        .step6_lifted_evals::<U>()?
+        .step7_pcs_verify::<U, CHECK_FOR_OVERFLOW>()?
+        .finish::<F>()
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn verify_dual_prime<IdealOverF, const CHECK_FOR_OVERFLOW: bool>(
+        vp: &(
+            ZipPlusParams<Zt::BinaryZt, Zt::BinaryLc>,
+            ZipPlusParams<Zt::ArbitraryZt, Zt::ArbitraryLc>,
+            ZipPlusParams<Zt::IntZt, Zt::IntLc>,
+        ),
+        proof: crate::DualPrimeProof<F>,
+        public_trace: &UairTrace<Zt::Int, Zt::Int, D, D>,
+        num_vars: usize,
+        project_scalar: impl Fn(&U::Scalar, &F::Config) -> DynamicPolynomialF<F>,
+        project_ideal: impl Fn(&IdealOrZero<U::Ideal>, &F::Config) -> IdealOverF + Copy,
+    ) -> Result<(), ProtocolError<F, IdealOverF>>
+    where
+        IdealOverF: Ideal + IdealCheck<DynamicPolynomialF<F>>,
+    {
+        let ideal_check_z = proof.ideal_check_z;
+        ZincPlusPiop::<Zt, U, F, D, FD>::step0_reconstruct_transcript::<IdealOverF>(
+            vp,
+            proof.inner,
+            public_trace,
+            num_vars,
+        )?
+        .step1_prime_projection()?
+        .step2_ideal_check_typed(project_ideal, ConstraintRing::Fp)?
+        .verify_additional_typed_ideal_check(project_ideal, ideal_check_z, ConstraintRing::Z)?
         .step3_eval_projection(project_scalar)?
         .step4_sumcheck_verify()?
         .step5_multipoint_eval::<U>()?
