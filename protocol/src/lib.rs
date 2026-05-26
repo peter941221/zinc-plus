@@ -479,19 +479,27 @@ mod tests {
     use crate::fold::FoldBinaryTrace4x;
     use crypto_bigint::U64;
     use crypto_primitives::{
-        Field, crypto_bigint_int::Int, crypto_bigint_monty::MontyField, crypto_bigint_uint::Uint,
+        ConstSemiring, Field, crypto_bigint_int::Int, crypto_bigint_monty::MontyField,
+        crypto_bigint_uint::Uint,
     };
     use rand::rng;
+    use std::marker::PhantomData;
     use zinc_piop::{
         combined_poly_resolver::CombinedPolyResolverError, multipoint_eval::MultipointEvalError,
     };
-    use zinc_poly::univariate::{binary::BinaryPolyInnerProduct, dense::DensePolyInnerProduct};
+    use zinc_poly::{
+        mle::DenseMultilinearExtension,
+        univariate::{binary::BinaryPolyInnerProduct, dense::DensePolyInnerProduct},
+    };
     use zinc_primality::MillerRabin;
     use zinc_test_uair::{
         BigLinearUair, BigLinearUairWithPublicInput, BinaryDecompositionUair, GenerateRandomTrace,
         ShaProxy, TestUairMixedShifts, TestUairNoMultiplication, TestUairSimpleMultiplication,
     };
-    use zinc_uair::{ideal::DegreeOneIdeal, ideal_collector::IdealOrZero};
+    use zinc_uair::{
+        ConstraintRing, PublicColumnLayout, TotalColumnLayout, TraceRow, Uair, UairTrace,
+        ideal::DegreeOneIdeal, ideal_collector::IdealOrZero,
+    };
     use zinc_utils::{
         CHECKED,
         from_ref::FromRef,
@@ -754,6 +762,139 @@ mod tests {
 
         run_protocol!(false);
 
+        run_protocol!(true);
+    }
+
+    #[derive(Clone, Debug)]
+    struct TypedLinearUair<R>(PhantomData<R>);
+
+    impl<R> Uair for TypedLinearUair<R>
+    where
+        R: ConstSemiring + From<i32> + 'static,
+    {
+        type Ideal = DegreeOneIdeal<R>;
+        type Scalar = DensePolynomial<R, D>;
+
+        fn signature() -> zinc_uair::UairSignature {
+            zinc_uair::UairSignature::new(
+                TotalColumnLayout::new(0, 2, 0),
+                PublicColumnLayout::default(),
+                vec![],
+                vec![],
+            )
+        }
+
+        fn constrain_general<B, FromR, MulByScalar, IFromR>(
+            b: &mut B,
+            up: TraceRow<B::Expr>,
+            _down: TraceRow<B::Expr>,
+            _from_ref: FromR,
+            _mbs: MulByScalar,
+            ideal_from_ref: IFromR,
+        ) where
+            B: zinc_uair::ConstraintBuilder,
+            FromR: Fn(&Self::Scalar) -> B::Expr,
+            MulByScalar: Fn(&B::Expr, &Self::Scalar) -> Option<B::Expr>,
+            IFromR: Fn(&Self::Ideal) -> B::Ideal,
+        {
+            let up = up.arbitrary_poly;
+            let fp_ideal = ideal_from_ref(&DegreeOneIdeal::new(R::from(2)));
+            let z_ideal = ideal_from_ref(&DegreeOneIdeal::new(R::from(3)));
+
+            b.assert_in_ideal_typed(up[0].clone() - &up[1], &fp_ideal, ConstraintRing::Fp);
+            b.assert_in_ideal_typed(up[0].clone() + &up[1], &z_ideal, ConstraintRing::Z);
+            b.assert_zero(up[0].clone() - &up[0]);
+        }
+    }
+
+    impl<R> GenerateRandomTrace<D> for TypedLinearUair<R>
+    where
+        R: ConstSemiring + From<i32> + 'static,
+    {
+        type PolyCoeff = R;
+        type Int = R;
+
+        fn generate_random_trace<Rng: rand::RngCore + ?Sized>(
+            num_vars: usize,
+            _rng: &mut Rng,
+        ) -> UairTrace<'static, R, R, D, D> {
+            let len = 1 << num_vars;
+
+            let a_poly = DensePolynomial::new([R::from(0), R::from(1)]);
+            let b_poly = DensePolynomial::new([R::from(12), R::from(-5)]);
+
+            let a: DenseMultilinearExtension<DensePolynomial<R, D>> =
+                (0..len).map(|_| a_poly.clone()).collect();
+            let b: DenseMultilinearExtension<_> = (0..len).map(|_| b_poly.clone()).collect();
+
+            UairTrace {
+                arbitrary_poly: vec![a, b].into(),
+                ..Default::default()
+            }
+        }
+    }
+
+    fn do_test_typed<Zt, U>(
+        num_vars: usize,
+        linear_codes: (Zt::BinaryLc, Zt::ArbitraryLc, Zt::IntLc),
+        tag_filter: ConstraintRing,
+        verify_tag: ConstraintRing,
+        check_verification: impl Fn(Result<(), ProtocolError<F, IdealOrZero<DegreeOneIdeal<F>>>>),
+    ) where
+        Zt: ZincTypes<D, QUARTER_D>,
+        <Zt::BinaryZt as ZipTypes>::Cw: ProjectableToField<F>,
+        <Zt::ArbitraryZt as ZipTypes>::Eval: ProjectableToField<F>,
+        <Zt::ArbitraryZt as ZipTypes>::Cw: ProjectableToField<F>,
+        <Zt::IntZt as ZipTypes>::Cw: ProjectableToField<F>,
+        U: Uair<Ideal = DegreeOneIdeal<Zt::Int>, Scalar = DensePolynomial<Zt::Int, D>>
+            + GenerateRandomTrace<D, PolyCoeff = Zt::Int, Int = Zt::Int>
+            + 'static,
+        F: for<'a> FromWithConfig<&'a Zt::Int>
+            + for<'a> FromWithConfig<&'a Zt::CombR>
+            + for<'a> FromWithConfig<&'a Zt::Chal>
+            + for<'a> FromWithConfig<&'a Zt::Pt>,
+        <F as Field>::Inner: FromRef<Zt::Fmod>,
+        <F as Field>::Modulus: FromRef<Zt::Fmod>,
+    {
+        let mut rng = rng();
+        let pp = setup_pp::<Zt>(num_vars, linear_codes);
+
+        let trace = U::generate_random_trace(num_vars, &mut rng);
+
+        let sig = U::signature();
+        let public_trace = trace.public(&sig);
+
+        macro_rules! run_protocol {
+            ($mle_first:ident) => {
+                let proof = ZincPlusPiop::<Zt, U, F, D, QUARTER_D>::prove_typed::<
+                    { $mle_first },
+                    CHECKED,
+                >(&pp, &trace, num_vars, project_scalar_fn, tag_filter)
+                .expect("Typed prover failed");
+
+                let mut transcript = PcsProverTranscript::new_from_commitments(std::iter::empty());
+                transcript.write(&proof).expect("Failed to serialize typed proof");
+                let mut transcript = transcript.into_verification_transcript();
+                let proof_2 = transcript
+                    .read()
+                    .expect("Failed to deserialize typed proof after serialization");
+                assert_eq!(proof, proof_2);
+
+                let verification_result =
+                    ZincPlusPiop::<Zt, U, F, D, QUARTER_D>::verify_typed::<_, CHECKED>(
+                        &pp,
+                        proof,
+                        &public_trace,
+                        num_vars,
+                        project_scalar_fn,
+                        default_project_ideal!(),
+                        verify_tag,
+                    );
+                check_verification(verification_result);
+            };
+        }
+
+        run_protocol!(false);
         run_protocol!(true);
     }
 
@@ -1128,6 +1269,59 @@ mod tests {
             |proof| proof.ideal_check.combined_mle_values.swap(0, 1),
             |res| {
                 assert!(matches!(res.unwrap_err(), ProtocolError::IdealCheck(..)));
+            },
+        );
+    }
+
+    #[test]
+    fn test_typed_protocol_e2e_fp() {
+        let num_vars = 4;
+        do_test_typed::<TestZincTypesIprs, TypedLinearUair<ZtInt>>(
+            num_vars,
+            (
+                make_iprs(num_vars),
+                make_iprs(num_vars),
+                make_iprs(num_vars),
+            ),
+            ConstraintRing::Fp,
+            ConstraintRing::Fp,
+            |res| res.unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_typed_protocol_e2e_z() {
+        let num_vars = 4;
+        do_test_typed::<TestZincTypesIprs, TypedLinearUair<ZtInt>>(
+            num_vars,
+            (
+                make_iprs(num_vars),
+                make_iprs(num_vars),
+                make_iprs(num_vars),
+            ),
+            ConstraintRing::Z,
+            ConstraintRing::Z,
+            |res| res.unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_typed_protocol_rejects_mismatched_tag() {
+        let num_vars = 4;
+        do_test_typed::<TestZincTypesIprs, TypedLinearUair<ZtInt>>(
+            num_vars,
+            (
+                make_iprs(num_vars),
+                make_iprs(num_vars),
+                make_iprs(num_vars),
+            ),
+            ConstraintRing::Fp,
+            ConstraintRing::Z,
+            |res| {
+                assert!(matches!(
+                    res.unwrap_err(),
+                    ProtocolError::IdealCheck(..) | ProtocolError::Resolver(..)
+                ));
             },
         );
     }
