@@ -558,6 +558,52 @@ impl_with_type_bounds!(ProverProjectedMleFirst
 
 impl_with_type_bounds!(ProverIdealChecked
 {
+    pub fn prove_additional_typed_ideal_check(
+        &mut self,
+        project_scalar: impl Fn(&U::Scalar, &F::Config) -> DynamicPolynomialF<F>,
+        tag_filter: ConstraintRing,
+    ) -> Result<IdealCheckProof<F>, ProtocolError<F, U::Ideal>> {
+        let field_cfg = self
+            .base
+            .pcs_transcript
+            .fs_transcript
+            .get_random_field_cfg::<F, Zt::Fmod, Zt::PrimeTest>();
+
+        let projected_scalars_fx = project_scalars::<F, U>(|s| project_scalar(s, &field_cfg));
+        let num_constraints = count_constraints::<U>();
+
+        match &self.projected_trace {
+            ProjectedTrace::RowMajor(_) => {
+                let projected_trace =
+                    project_trace_coeffs_row_major(self.base.original_trace, &field_cfg);
+                let (proof, _) = U::prove_combined_typed(
+                    &mut self.base.pcs_transcript.fs_transcript,
+                    &projected_trace,
+                    &projected_scalars_fx,
+                    num_constraints,
+                    self.base.num_vars,
+                    &field_cfg,
+                    tag_filter,
+                )?;
+                Ok(proof)
+            }
+            ProjectedTrace::ColumnMajor(_) => {
+                let projected_trace =
+                    project_trace_coeffs_column_major(self.base.original_trace, &field_cfg);
+                let (proof, _) = U::prove_mle_first_typed(
+                    &mut self.base.pcs_transcript.fs_transcript,
+                    &projected_trace,
+                    &projected_scalars_fx,
+                    num_constraints,
+                    self.base.num_vars,
+                    &field_cfg,
+                    tag_filter,
+                )?;
+                Ok(proof)
+            }
+        }
+    }
+
     /// Step 4: Evaluation projection (`\psi_a`: `F_q[X] -> F_q`). Samples
     /// `a in F_q`, evaluates polynomials at `X = a`.
     pub fn step4_eval_projection(
@@ -1007,6 +1053,46 @@ where
             .step7_lift_and_project()?
             .step8_pcs_open::<CHECK_FOR_OVERFLOW>()?
             .finish()
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn prove_dual_prime<const MLE_FIRST: bool, const CHECK_FOR_OVERFLOW: bool>(
+        pp: &(
+            ZipPlusParams<Zt::BinaryZt, Zt::BinaryLc>,
+            ZipPlusParams<Zt::ArbitraryZt, Zt::ArbitraryLc>,
+            ZipPlusParams<Zt::IntZt, Zt::IntLc>,
+        ),
+        trace: &UairTrace<'static, Zt::Int, Zt::Int, D, D>,
+        num_vars: usize,
+        project_scalar: impl Fn(&U::Scalar, &F::Config) -> DynamicPolynomialF<F> + Copy,
+    ) -> Result<crate::DualPrimeProof<F>, ProtocolError<F, U::Ideal>> {
+        let committed = Self::step0_fold(trace)?.step1_commit(pp, num_vars)?;
+
+        let mut ideal_checked = if MLE_FIRST {
+            committed
+                .step2_mle_first(project_scalar)?
+                .step3_ideal_check_typed(ConstraintRing::Fp)?
+        } else {
+            committed
+                .step2_combined(project_scalar)?
+                .step3_ideal_check_typed(ConstraintRing::Fp)?
+        };
+
+        let ideal_check_z =
+            ideal_checked.prove_additional_typed_ideal_check(project_scalar, ConstraintRing::Z)?;
+
+        let inner = ideal_checked
+            .step4_eval_projection()?
+            .step5_sumcheck()?
+            .step6_multipoint_eval()?
+            .step7_lift_and_project()?
+            .step8_pcs_open::<CHECK_FOR_OVERFLOW>()?
+            .finish()?;
+
+        Ok(crate::DualPrimeProof {
+            inner,
+            ideal_check_z,
+        })
     }
 }
 
