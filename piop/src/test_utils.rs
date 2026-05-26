@@ -15,7 +15,7 @@ use num_traits::Zero;
 use zinc_poly::univariate::{dense::DensePolynomial, dynamic::over_field::DynamicPolynomialF};
 use zinc_test_uair::GenerateRandomTrace;
 use zinc_transcript::traits::Transcript;
-use zinc_uair::{Uair, UairTrace, constraint_counter::count_constraints};
+use zinc_uair::{ConstraintRing, Uair, UairTrace, constraint_counter::count_constraints};
 
 pub const LIMBS: usize = 4;
 
@@ -131,6 +131,114 @@ where
         num_constraints,
         num_vars,
         &field_cfg,
+    )
+    .unwrap();
+
+    (proof, state, scalars, trace)
+}
+
+/// Run typed ideal check prover using MLE-first approach.
+#[allow(clippy::type_complexity)]
+pub fn run_ideal_check_prover_linear_typed<U, const DEGREE_PLUS_ONE: usize>(
+    num_vars: usize,
+    trace: &UairTrace<Int<5>, Int<5>, DEGREE_PLUS_ONE, DEGREE_PLUS_ONE>,
+    transcript: &mut impl Transcript,
+    tag_filter: ConstraintRing,
+) -> (
+    IdealCheckProof<F>,
+    IdealCheckProverState<F>,
+    HashMap<U::Scalar, DynamicPolynomialF<F>>,
+    ColumnMajorTrace<F>,
+)
+where
+    U: Uair<Scalar = DensePolynomial<Int<5>, DEGREE_PLUS_ONE>>
+        + GenerateRandomTrace<DEGREE_PLUS_ONE, PolyCoeff = Int<5>, Int = Int<5>>
+        + IdealCheckProtocol,
+    F: FromWithConfig<Int<5>>,
+{
+    assert!(
+        U::signature()
+            .witness_cols()
+            .num_binary_poly_cols()
+            .is_zero()
+            && U::signature().witness_cols().num_int_cols().is_zero(),
+        "the signature should be single typed"
+    );
+
+    let field_cfg = test_config();
+    let num_constraints = count_constraints::<U>();
+
+    let scalars = project_scalars::<F, U>(|scalar| {
+        scalar
+            .iter()
+            .map(|coeff| F::from_with_cfg(coeff, &field_cfg))
+            .collect()
+    });
+
+    let trace: ColumnMajorTrace<F> = project_trace_coeffs_column_major(trace, &field_cfg);
+
+    let (proof, state) = U::prove_mle_first_typed(
+        transcript,
+        &trace,
+        &scalars,
+        num_constraints,
+        num_vars,
+        &field_cfg,
+        tag_filter,
+    )
+    .unwrap();
+
+    (proof, state, scalars, trace)
+}
+
+/// Run typed ideal check prover using combined polynomial approach.
+#[allow(clippy::type_complexity)]
+pub fn run_ideal_check_prover_combined_typed<U, const DEGREE_PLUS_ONE: usize>(
+    num_vars: usize,
+    trace: &UairTrace<Int<5>, Int<5>, DEGREE_PLUS_ONE, DEGREE_PLUS_ONE>,
+    transcript: &mut impl Transcript,
+    tag_filter: ConstraintRing,
+) -> (
+    IdealCheckProof<F>,
+    IdealCheckProverState<F>,
+    HashMap<U::Scalar, DynamicPolynomialF<F>>,
+    RowMajorTrace<F>,
+)
+where
+    U: Uair<Scalar = DensePolynomial<Int<5>, DEGREE_PLUS_ONE>>
+        + GenerateRandomTrace<DEGREE_PLUS_ONE, PolyCoeff = Int<5>, Int = Int<5>>
+        + IdealCheckProtocol,
+    F: FromWithConfig<Int<5>>,
+{
+    assert!(
+        U::signature()
+            .witness_cols()
+            .num_binary_poly_cols()
+            .is_zero()
+            && U::signature().witness_cols().num_int_cols().is_zero(),
+        "the signature should be single typed"
+    );
+
+    let field_cfg = test_config();
+    let num_constraints = count_constraints::<U>();
+
+    let scalars = project_scalars::<F, U>(|scalar| {
+        scalar
+            .iter()
+            .map(|coeff| F::from_with_cfg(coeff, &field_cfg))
+            .collect()
+    });
+
+    let trace: RowMajorTrace<F> = project_trace_coeffs_row_major(trace, &field_cfg);
+
+    let (proof, state) = U::prove_combined_typed(
+        transcript,
+        &trace,
+        &scalars,
+        num_constraints,
+        num_vars,
+        &field_cfg,
+        tag_filter,
     )
     .unwrap();
 

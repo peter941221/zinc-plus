@@ -17,6 +17,7 @@ use zinc_poly::{
 };
 use zinc_transcript::traits::{ConstTranscribable, Transcript};
 use zinc_uair::{
+    ConstraintRing,
     Uair,
     degree_counter::count_constraint_degrees,
     ideal::{Ideal, IdealCheck},
@@ -125,6 +126,53 @@ pub trait IdealCheckProtocol: Uair {
         num_vars: usize,
         ideal_over_f_from_ref: IdealOverFFromRef,
         field_cfg: &F::Config,
+    ) -> Result<VerifierSubclaim<F>, IdealCheckError<F, IdealOverF>>
+    where
+        F: InnerTransparentField,
+        F::Inner: ConstTranscribable,
+        F::Modulus: ConstTranscribable,
+        IdealOverF: Ideal + IdealCheck<DynamicPolynomialF<F>>,
+        IdealOverFFromRef: Fn(&IdealOrZero<Self::Ideal>) -> IdealOverF;
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn prove_mle_first_typed<F>(
+        transcript: &mut impl Transcript,
+        trace_matrix: &ColumnMajorTrace<F>,
+        projected_scalars: &HashMap<Self::Scalar, DynamicPolynomialF<F>>,
+        num_constraints: usize,
+        num_vars: usize,
+        field_cfg: &F::Config,
+        tag_filter: ConstraintRing,
+    ) -> Result<(Proof<F>, ProverState<F>), IdealCheckError<F, Self::Ideal>>
+    where
+        F: InnerTransparentField,
+        F::Inner: ConstTranscribable,
+        F::Modulus: ConstTranscribable;
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn prove_combined_typed<F>(
+        transcript: &mut impl Transcript,
+        trace_matrix: &RowMajorTrace<F>,
+        projected_scalars: &HashMap<Self::Scalar, DynamicPolynomialF<F>>,
+        num_constraints: usize,
+        num_vars: usize,
+        field_cfg: &F::Config,
+        tag_filter: ConstraintRing,
+    ) -> Result<(Proof<F>, ProverState<F>), IdealCheckError<F, Self::Ideal>>
+    where
+        F: InnerTransparentField,
+        F::Inner: ConstTranscribable,
+        F::Modulus: ConstTranscribable;
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn verify_as_subprotocol_typed<F, IdealOverF, IdealOverFFromRef>(
+        transcript: &mut impl Transcript,
+        proof: Proof<F>,
+        num_constraints: usize,
+        num_vars: usize,
+        ideal_over_f_from_ref: IdealOverFFromRef,
+        field_cfg: &F::Config,
+        tag_filter: ConstraintRing,
     ) -> Result<VerifierSubclaim<F>, IdealCheckError<F, IdealOverF>>
     where
         F: InnerTransparentField,
@@ -338,6 +386,191 @@ where
             values: combined_mle_values,
         })
     }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn prove_mle_first_typed<F>(
+        transcript: &mut impl Transcript,
+        trace_matrix: &ColumnMajorTrace<F>,
+        projected_scalars: &HashMap<U::Scalar, DynamicPolynomialF<F>>,
+        num_constraints: usize,
+        num_vars: usize,
+        field_cfg: &F::Config,
+        tag_filter: ConstraintRing,
+    ) -> Result<(Proof<F>, ProverState<F>), IdealCheckError<F, U::Ideal>>
+    where
+        F: InnerTransparentField,
+        F::Inner: ConstTranscribable,
+        F::Modulus: ConstTranscribable,
+    {
+        let evaluation_point = transcript.get_field_challenges(num_vars, field_cfg);
+
+        let ideal_collector = collect_ideals::<U>(num_constraints);
+        let degrees = count_constraint_degrees::<U>();
+
+        let mut linear_on_tag: Vec<usize> = Vec::new();
+        let mut nonlinear_on_tag: Vec<usize> = Vec::new();
+        for (idx, (ideal, tag)) in ideal_collector
+            .ideals
+            .iter()
+            .zip(ideal_collector.tags.iter())
+            .enumerate()
+        {
+            if *tag != tag_filter || ideal.is_zero_ideal() {
+                continue;
+            }
+            if degrees[idx] <= 1 {
+                linear_on_tag.push(idx);
+            } else {
+                nonlinear_on_tag.push(idx);
+            }
+        }
+
+        let mut combined_mle_values = vec![DynamicPolynomialF::ZERO; num_constraints];
+
+        if !linear_on_tag.is_empty() {
+            let linear_values = combined_poly_builder::evaluate_combined_polynomials::<_, U>(
+                trace_matrix,
+                projected_scalars,
+                num_constraints,
+                &evaluation_point,
+                field_cfg,
+            )?;
+
+            for idx in linear_on_tag {
+                combined_mle_values[idx] = linear_values[idx].clone();
+            }
+        }
+
+        if !nonlinear_on_tag.is_empty() {
+            let row_major = column_major_to_row_major(trace_matrix);
+            let values = combined_poly_builder::evaluate_for_constraints::<_, U>(
+                &row_major,
+                projected_scalars,
+                num_constraints,
+                field_cfg,
+                &nonlinear_on_tag,
+                &evaluation_point,
+            )?;
+            for (&idx, value) in nonlinear_on_tag.iter().zip(values) {
+                combined_mle_values[idx] = value;
+            }
+        }
+
+        let mut transcription_buf: Vec<u8> = vec![0; F::Inner::NUM_BYTES];
+        combined_mle_values.iter().for_each(|combined_mle_value| {
+            transcript
+                .absorb_random_field_slice(&combined_mle_value.coeffs, &mut transcription_buf);
+        });
+
+        Ok((
+            Proof {
+                combined_mle_values,
+            },
+            ProverState { evaluation_point },
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn prove_combined_typed<F>(
+        transcript: &mut impl Transcript,
+        trace_matrix: &RowMajorTrace<F>,
+        projected_scalars: &HashMap<U::Scalar, DynamicPolynomialF<F>>,
+        num_constraints: usize,
+        num_vars: usize,
+        field_cfg: &F::Config,
+        tag_filter: ConstraintRing,
+    ) -> Result<(Proof<F>, ProverState<F>), IdealCheckError<F, U::Ideal>>
+    where
+        F: InnerTransparentField,
+        F::Inner: ConstTranscribable,
+        F::Modulus: ConstTranscribable,
+    {
+        let ideal_collector = collect_ideals::<U>(num_constraints);
+        let on_tag_non_zero_indices: Vec<usize> = ideal_collector
+            .ideals
+            .iter()
+            .zip(ideal_collector.tags.iter())
+            .enumerate()
+            .filter(|(_, (ideal, tag))| !ideal.is_zero_ideal() && **tag == tag_filter)
+            .map(|(idx, _)| idx)
+            .collect();
+
+        let evaluation_point = transcript.get_field_challenges(num_vars, field_cfg);
+
+        let mut combined_mle_values = vec![DynamicPolynomialF::ZERO; num_constraints];
+        if !on_tag_non_zero_indices.is_empty() {
+            let computed = combined_poly_builder::evaluate_for_constraints::<_, U>(
+                trace_matrix,
+                projected_scalars,
+                num_constraints,
+                field_cfg,
+                &on_tag_non_zero_indices,
+                &evaluation_point,
+            )?;
+
+            for (&ci, val) in on_tag_non_zero_indices.iter().zip(computed) {
+                combined_mle_values[ci] = val;
+            }
+        }
+
+        let mut transcription_buf: Vec<u8> = vec![0; F::Inner::NUM_BYTES];
+        combined_mle_values.iter().for_each(|combined_mle_value| {
+            transcript
+                .absorb_random_field_slice(&combined_mle_value.coeffs, &mut transcription_buf);
+        });
+
+        Ok((
+            Proof {
+                combined_mle_values,
+            },
+            ProverState { evaluation_point },
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn verify_as_subprotocol_typed<F, IdealOverF, IdealOverFFromRef>(
+        transcript: &mut impl Transcript,
+        proof: Proof<F>,
+        num_constraints: usize,
+        num_vars: usize,
+        ideal_over_f_from_ref: IdealOverFFromRef,
+        field_cfg: &F::Config,
+        tag_filter: ConstraintRing,
+    ) -> Result<VerifierSubclaim<F>, IdealCheckError<F, IdealOverF>>
+    where
+        F: InnerTransparentField,
+        F::Inner: ConstTranscribable,
+        F::Modulus: ConstTranscribable,
+        IdealOverF: Ideal + IdealCheck<DynamicPolynomialF<F>>,
+        IdealOverFFromRef: Fn(&IdealOrZero<U::Ideal>) -> IdealOverF,
+    {
+        let mut transcription_buf: Vec<u8> = vec![0; F::Inner::NUM_BYTES];
+
+        let combined_mle_values = proof.combined_mle_values;
+        let evaluation_point = transcript.get_field_challenges(num_vars, field_cfg);
+
+        for mle_value in &combined_mle_values {
+            transcript.absorb_random_field_slice(&mle_value.coeffs, &mut transcription_buf);
+        }
+
+        let ideal_collector = collect_ideals::<U>(num_constraints);
+
+        let (on_tag_ideals, on_tag_values): (Vec<_>, Vec<_>) = ideal_collector
+            .ideals
+            .iter()
+            .zip(ideal_collector.tags.iter())
+            .zip(combined_mle_values.iter())
+            .filter(|((ideal, tag), _)| !ideal.is_zero_ideal() && **tag == tag_filter)
+            .map(|((ideal, _), value)| (ideal_over_f_from_ref(ideal), value.clone()))
+            .unzip();
+
+        batched_ideal_check(&on_tag_ideals, &on_tag_values)?;
+
+        Ok(VerifierSubclaim {
+            evaluation_point,
+            values: combined_mle_values,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Error)]
@@ -352,21 +585,27 @@ pub enum IdealCheckError<F: PrimeField, I> {
 
 #[cfg(test)]
 mod tests {
-    use crypto_primitives::{crypto_bigint_int::Int, crypto_bigint_monty::MontyField};
+    use crypto_primitives::{ConstSemiring, crypto_bigint_int::Int, crypto_bigint_monty::MontyField};
 
     use rand::rng;
-    use zinc_poly::univariate::{dense::DensePolynomial, dynamic::over_field::DynamicPolynomialF};
+    use std::marker::PhantomData;
+    use zinc_poly::{
+        mle::DenseMultilinearExtension,
+        univariate::{dense::DensePolynomial, dynamic::over_field::DynamicPolynomialF},
+    };
     use zinc_test_uair::{
         GenerateRandomTrace, TestUairNoMultiplication, TestUairSimpleMultiplication,
     };
     use zinc_transcript::Blake3Transcript;
     use zinc_uair::{
+        ConstraintRing, PublicColumnLayout, TotalColumnLayout, TraceRow, Uair, UairTrace,
         constraint_counter::count_constraints,
         ideal::{DegreeOneIdeal, Ideal, IdealCheck},
     };
 
     use crate::test_utils::{
-        LIMBS, run_ideal_check_prover_combined, run_ideal_check_prover_linear, test_config,
+        LIMBS, run_ideal_check_prover_combined, run_ideal_check_prover_combined_typed,
+        run_ideal_check_prover_linear, run_ideal_check_prover_linear_typed, test_config,
     };
 
     use super::*;
@@ -457,5 +696,201 @@ mod tests {
         do_test::<TestUairSimpleMultiplication<Int<5>>, _, _, 32>(num_vars, |_ideal_over_ring| {
             IdealOrZero::<DegreeOneIdeal<_>>::zero()
         });
+    }
+
+    #[derive(Clone, Debug)]
+    struct TypedLinearUair<R>(PhantomData<R>);
+
+    impl<R> Uair for TypedLinearUair<R>
+    where
+        R: ConstSemiring + From<i32> + 'static,
+    {
+        type Ideal = DegreeOneIdeal<R>;
+        type Scalar = DensePolynomial<R, 32>;
+
+        fn signature() -> zinc_uair::UairSignature {
+            zinc_uair::UairSignature::new(
+                TotalColumnLayout::new(0, 2, 0),
+                PublicColumnLayout::default(),
+                vec![],
+                vec![],
+            )
+        }
+
+        fn constrain_general<B, FromR, MulByScalar, IFromR>(
+            b: &mut B,
+            up: TraceRow<B::Expr>,
+            _down: TraceRow<B::Expr>,
+            _from_ref: FromR,
+            _mbs: MulByScalar,
+            ideal_from_ref: IFromR,
+        ) where
+            B: zinc_uair::ConstraintBuilder,
+            FromR: Fn(&Self::Scalar) -> B::Expr,
+            MulByScalar: Fn(&B::Expr, &Self::Scalar) -> Option<B::Expr>,
+            IFromR: Fn(&Self::Ideal) -> B::Ideal,
+        {
+            let up = up.arbitrary_poly;
+            let fp_ideal = ideal_from_ref(&DegreeOneIdeal::new(R::from(2)));
+            let z_ideal = ideal_from_ref(&DegreeOneIdeal::new(R::from(3)));
+
+            b.assert_in_ideal_typed(up[0].clone() - &up[1], &fp_ideal, ConstraintRing::Fp);
+            b.assert_in_ideal_typed(up[0].clone() + &up[1], &z_ideal, ConstraintRing::Z);
+            b.assert_zero(up[0].clone() - &up[0]);
+        }
+    }
+
+    impl<R> GenerateRandomTrace<32> for TypedLinearUair<R>
+    where
+        R: ConstSemiring + From<i32> + 'static,
+    {
+        type PolyCoeff = R;
+        type Int = R;
+
+        fn generate_random_trace<Rng: rand::RngCore + ?Sized>(
+            num_vars: usize,
+            _rng: &mut Rng,
+        ) -> UairTrace<'static, R, R, 32, 32> {
+            let len = 1 << num_vars;
+
+            // a(X) = X
+            let a_poly = DensePolynomial::new([R::from(0), R::from(1)]);
+            // b(X) = 12 - 5X
+            // Then:
+            //   a - b = 6X - 12 = 6 * (X - 2)
+            //   a + b = 12 - 4X = -4 * (X - 3)
+            // so both typed constraints are satisfied and non-zero.
+            let b_poly = DensePolynomial::new([R::from(12), R::from(-5)]);
+
+            let a: DenseMultilinearExtension<DensePolynomial<R, 32>> =
+                (0..len).map(|_| a_poly.clone()).collect();
+
+            let b: DenseMultilinearExtension<_> = (0..len).map(|_| b_poly.clone()).collect();
+
+            UairTrace {
+                arbitrary_poly: vec![a, b].into(),
+                ..Default::default()
+            }
+        }
+    }
+
+    #[test]
+    fn typed_linear_prover_zeroes_off_tag_slots() {
+        let mut rng = rng();
+        let num_vars = 2;
+        let field_cfg = test_config();
+        let trace = TypedLinearUair::<Int<5>>::generate_random_trace(num_vars, &mut rng);
+
+        let (full_proof, ..) = run_ideal_check_prover_linear::<TypedLinearUair<Int<5>>, 32>(
+            num_vars,
+            &trace,
+            &mut Blake3Transcript::new(),
+        );
+        let (fp_proof, fp_state, ..) =
+            run_ideal_check_prover_linear_typed::<TypedLinearUair<Int<5>>, 32>(
+                num_vars,
+                &trace,
+                &mut Blake3Transcript::new(),
+                ConstraintRing::Fp,
+            );
+        let (z_proof, z_state, ..) =
+            run_ideal_check_prover_linear_typed::<TypedLinearUair<Int<5>>, 32>(
+                num_vars,
+                &trace,
+                &mut Blake3Transcript::new(),
+                ConstraintRing::Z,
+            );
+
+        assert_eq!(fp_proof.combined_mle_values[0], full_proof.combined_mle_values[0]);
+        assert_eq!(fp_proof.combined_mle_values[1], DynamicPolynomialF::ZERO);
+        assert_eq!(fp_proof.combined_mle_values[2], DynamicPolynomialF::ZERO);
+
+        assert_eq!(z_proof.combined_mle_values[0], DynamicPolynomialF::ZERO);
+        assert_eq!(z_proof.combined_mle_values[1], full_proof.combined_mle_values[1]);
+        assert_eq!(z_proof.combined_mle_values[2], DynamicPolynomialF::ZERO);
+
+        let fp_verify = TypedLinearUair::<Int<5>>::verify_as_subprotocol_typed(
+            &mut Blake3Transcript::new(),
+            fp_proof.clone(),
+            count_constraints::<TypedLinearUair<Int<5>>>(),
+            num_vars,
+            |ideal_over_ring| ideal_over_ring.map(|i| DegreeOneIdeal::from_with_cfg(i, &field_cfg)),
+            &field_cfg,
+            ConstraintRing::Fp,
+        )
+        .expect("typed fp verification failed");
+        let z_verify = TypedLinearUair::<Int<5>>::verify_as_subprotocol_typed(
+            &mut Blake3Transcript::new(),
+            z_proof.clone(),
+            count_constraints::<TypedLinearUair<Int<5>>>(),
+            num_vars,
+            |ideal_over_ring| ideal_over_ring.map(|i| DegreeOneIdeal::from_with_cfg(i, &field_cfg)),
+            &field_cfg,
+            ConstraintRing::Z,
+        )
+        .expect("typed z verification failed");
+
+        assert_eq!(fp_state.evaluation_point, fp_verify.evaluation_point);
+        assert_eq!(z_state.evaluation_point, z_verify.evaluation_point);
+    }
+
+    #[test]
+    fn typed_combined_prover_zeroes_off_tag_slots() {
+        let mut rng = rng();
+        let num_vars = 2;
+        let field_cfg = test_config();
+        let trace = TypedLinearUair::<Int<5>>::generate_random_trace(num_vars, &mut rng);
+
+        let (full_proof, ..) = run_ideal_check_prover_combined::<TypedLinearUair<Int<5>>, 32>(
+            num_vars,
+            &trace,
+            &mut Blake3Transcript::new(),
+        );
+        let (fp_proof, fp_state, ..) =
+            run_ideal_check_prover_combined_typed::<TypedLinearUair<Int<5>>, 32>(
+                num_vars,
+                &trace,
+                &mut Blake3Transcript::new(),
+                ConstraintRing::Fp,
+            );
+        let (z_proof, z_state, ..) =
+            run_ideal_check_prover_combined_typed::<TypedLinearUair<Int<5>>, 32>(
+                num_vars,
+                &trace,
+                &mut Blake3Transcript::new(),
+                ConstraintRing::Z,
+            );
+
+        assert_eq!(fp_proof.combined_mle_values[0], full_proof.combined_mle_values[0]);
+        assert_eq!(fp_proof.combined_mle_values[1], DynamicPolynomialF::ZERO);
+        assert_eq!(fp_proof.combined_mle_values[2], DynamicPolynomialF::ZERO);
+
+        assert_eq!(z_proof.combined_mle_values[0], DynamicPolynomialF::ZERO);
+        assert_eq!(z_proof.combined_mle_values[1], full_proof.combined_mle_values[1]);
+        assert_eq!(z_proof.combined_mle_values[2], DynamicPolynomialF::ZERO);
+
+        let fp_verify = TypedLinearUair::<Int<5>>::verify_as_subprotocol_typed(
+            &mut Blake3Transcript::new(),
+            fp_proof.clone(),
+            count_constraints::<TypedLinearUair<Int<5>>>(),
+            num_vars,
+            |ideal_over_ring| ideal_over_ring.map(|i| DegreeOneIdeal::from_with_cfg(i, &field_cfg)),
+            &field_cfg,
+            ConstraintRing::Fp,
+        )
+        .expect("typed fp verification failed");
+        let z_verify = TypedLinearUair::<Int<5>>::verify_as_subprotocol_typed(
+            &mut Blake3Transcript::new(),
+            z_proof.clone(),
+            count_constraints::<TypedLinearUair<Int<5>>>(),
+            num_vars,
+            |ideal_over_ring| ideal_over_ring.map(|i| DegreeOneIdeal::from_with_cfg(i, &field_cfg)),
+            &field_cfg,
+            ConstraintRing::Z,
+        )
+        .expect("typed z verification failed");
+
+        assert_eq!(fp_state.evaluation_point, fp_verify.evaluation_point);
+        assert_eq!(z_state.evaluation_point, z_verify.evaluation_point);
     }
 }
